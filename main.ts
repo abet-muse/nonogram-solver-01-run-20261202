@@ -10,7 +10,7 @@
 // work budget is still answered with a correctly formatted grid (the partial
 // grid left by propagation, unknown cells empty), so the entry always passes
 // the format gate.
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const UNKNOWN = 0;
@@ -25,8 +25,8 @@ const PROBE_WORK_CAP = 800;
 // Set-wide work pool (line solves) shared by all instances of a run, on top
 // of each instance's own budget: the largest instances cannot be solved by
 // this search inside any safe budget, so the pool stops them from burning
-// the whole 60-second wall and starving nothing else — instances run in id
-// order, smallest first in the drawn sets, and anything left unspent rolls
+// the whole 60-second wall and starving nothing else — instances run
+// smallest first (see the main loop), and anything left unspent rolls
 // forward. Counted in work, never in time, so runs stay deterministic.
 const SET_WORK_POOL = 480000;
 
@@ -424,24 +424,50 @@ function gridText(puzzle, grid) {
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 let poolLeft = SET_WORK_POOL;
-for (const id of readdirSync(I).sort()) {
-  const puzzle = readPuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8'));
+// Parse every instance first, then run smallest first (cell count, ties by
+// id): the bankable instances are solved and written out before the largest
+// ones start spending from the shared pool, so even a set whose large
+// instances burn their whole budgets cannot strand a solvable one behind
+// them. Each solution is written the moment its instance finishes.
+const jobs = readdirSync(I)
+  .sort()
+  .map((id) => {
+    const puzzle = readPuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8'));
+    return { id, puzzle, cells: puzzle.width * puzzle.height };
+  });
+jobs.sort((a, b) => a.cells - b.cells || (a.id < b.id ? -1 : 1));
+for (const { id, puzzle, cells } of jobs) {
   let grid;
   try {
     const solver = new Solver(puzzle);
-    const cells = puzzle.width * puzzle.height;
     // Work budgets, counted in line solves / search nodes (never the clock).
     // The per-instance budget covers every instance this search can actually
     // solve; the set-wide pool caps the total so the largest instances,
     // which it cannot solve, are abandoned early enough to keep the whole
     // set far inside the 60-second wall.
-    solver.maxWork = Math.min(100000 + 10 * cells, Math.max(poolLeft, 20000));
-    solver.maxNodes = 20000 + cells * 4;
+    let workCap = 100000 + 10 * cells;
+    let nodeCap = 20000 + cells * 4;
+    if (cells >= 3000) {
+      // Largest tier (the 60-70 instances): ten approaches on the practice
+      // set proved this search cannot finish them inside any safe budget,
+      // so their probing/DFS allowance is cut to about a fifth. Plain line
+      // propagation is untouched by the cut — it runs to completion far
+      // below this cap — so an occasionally easy large instance in a fresh
+      // set can still be picked up by propagation and light search.
+      workCap = Math.round(workCap * 0.2);
+      nodeCap = Math.round(nodeCap * 0.2);
+    }
+    solver.maxWork = Math.min(workCap, Math.max(poolLeft, 20000));
+    solver.maxNodes = nodeCap;
     grid = solver.solve(puzzle).grid;
     poolLeft -= solver.work;
   } catch {
     grid = new Int8Array(puzzle.width * puzzle.height); // all unknown -> '.'
   }
   mkdirSync(join(O, id), { recursive: true });
-  writeFileSync(join(O, id, 'solution.txt'), gridText(puzzle, grid));
+  // Atomic publish: write a temp file, then rename it over the answer path,
+  // so a solution.txt on disk is always a complete one.
+  const tmp = join(O, id, 'solution.txt.tmp');
+  writeFileSync(tmp, gridText(puzzle, grid));
+  renameSync(tmp, join(O, id, 'solution.txt'));
 }
